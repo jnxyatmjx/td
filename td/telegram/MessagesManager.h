@@ -114,6 +114,7 @@
 
 namespace td {
 
+class AiComposeStyle;
 struct BinlogEvent;
 class BusinessBotManageBar;
 class ChatTheme;
@@ -201,10 +202,6 @@ class MessagesManager final : public Actor {
                                              vector<tl_object_ptr<telegram_api::searchResultsCalendarPeriod>> &&periods,
                                              Promise<td_api::object_ptr<td_api::messageCalendar>> &&promise);
 
-  void on_get_call_messages(MessageId from_message_id, int32 limit, MessageSearchFilter filter, int32 total_count,
-                            vector<telegram_api::object_ptr<telegram_api::Message>> &&messages,
-                            Promise<td_api::object_ptr<td_api::foundMessages>> &&promise);
-
   void on_get_dialog_messages_search_result(DialogId dialog_id, MessageTopic message_topic, const string &query,
                                             DialogId sender_dialog_id, MessageId from_message_id, int32 offset,
                                             int32 limit, MessageSearchFilter filter, const ReactionType &tag,
@@ -214,14 +211,15 @@ class MessagesManager final : public Actor {
 
   void on_failed_dialog_messages_search(DialogId dialog_id, int64 random_id);
 
-  void on_get_dialog_message_count(DialogId dialog_id, MessageTopic message_topic, MessageSearchFilter filter,
-                                   int32 total_count, Promise<int32> &&promise);
+  void on_get_dialog_message_count(DialogId dialog_id, MessageSearchFilter filter, int32 total_count);
 
   void on_get_scheduled_server_messages(DialogId dialog_id, uint32 generation,
                                         vector<tl_object_ptr<telegram_api::Message>> &&messages, bool is_not_modified);
 
   MessageFullId on_get_message(DialogId dialog_id, telegram_api::object_ptr<telegram_api::Message> message_ptr,
                                bool from_update, bool is_scheduled, const char *source);
+
+  MessageFullId on_get_message_from_database(const MessageDbMessage &message, const char *source);
 
   void open_secret_message(SecretChatId secret_chat_id, int64 random_id, Promise<Unit> &&promise);
 
@@ -268,6 +266,8 @@ class MessagesManager final : public Actor {
   void on_update_dialog_draft_message(DialogId dialog_id, MessageId top_thread_message_id,
                                       telegram_api::object_ptr<telegram_api::DraftMessage> &&draft_message,
                                       int32 try_count = 0);
+
+  void on_update_dialog_ai_compose_style(DialogId dialog_id, unique_ptr<AiComposeStyle> &&ai_compose_style);
 
   void on_update_dialog_is_pinned(FolderId folder_id, DialogId dialog_id, bool is_pinned);
 
@@ -809,9 +809,6 @@ class MessagesManager final : public Actor {
                                MessageSearchFilter filter,
                                Promise<td_api::object_ptr<td_api::foundMessages>> &&promise);
 
-  void search_call_messages(const string &offset, int32 limit, bool only_missed,
-                            Promise<td_api::object_ptr<td_api::foundMessages>> &&promise);
-
   void load_active_live_location_messages(Promise<Unit> &&promise);
 
   void get_dialog_message_by_date(DialogId dialog_id, int32 date,
@@ -830,8 +827,7 @@ class MessagesManager final : public Actor {
       telegram_api::object_ptr<telegram_api::messages_searchResultsPositions> positions,
       Promise<td_api::object_ptr<td_api::messagePositions>> &&promise);
 
-  void get_dialog_message_count(DialogId dialog_id, const td_api::object_ptr<td_api::MessageTopic> &topic_id,
-                                MessageSearchFilter filter, bool return_local, Promise<int32> &&promise);
+  int32 get_dialog_message_count_local(DialogId dialog_id, MessageSearchFilter filter) const;
 
   void get_dialog_message_position(MessageFullId message_full_id, MessageSearchFilter filter,
                                    const td_api::object_ptr<td_api::MessageTopic> &topic_id, Promise<int32> &&promise);
@@ -1355,6 +1351,7 @@ class MessagesManager final : public Actor {
     uint32 available_reactions_generation = 0;
     MessageTtl message_ttl;
     unique_ptr<DraftMessage> draft_message;
+    unique_ptr<AiComposeStyle> ai_compose_style;
     unique_ptr<DialogActionBar> action_bar;
     unique_ptr<BusinessBotManageBar> business_bot_manage_bar;
     LogEventIdWithGeneration save_draft_message_log_event_id;
@@ -1770,12 +1767,6 @@ class MessagesManager final : public Actor {
 
   static std::pair<DialogId, unique_ptr<Message>> create_message(Td *td, MessageInfo &&message_info,
                                                                  bool is_guest_message, const char *source);
-
-  void get_topic_unread_message_count(DialogId dialog_id, const MessageTopic &message_topic, MessageSearchFilter filter,
-                                      Promise<int32> &&promise);
-
-  void get_dialog_message_count_from_server(DialogId dialog_id, MessageTopic message_topic, MessageSearchFilter filter,
-                                            Promise<int32> &&promise);
 
   MessageFullId on_get_message(MessageInfo &&message_info, const bool from_update, const char *source);
 
@@ -2515,6 +2506,8 @@ class MessagesManager final : public Actor {
 
   void send_update_chat_draft_message(Dialog *d);
 
+  void send_update_chat_text_composition_parameters(const Dialog *d);
+
   void send_update_last_message_if_needed(const Dialog *d, const Message *m, const char *source) const;
 
   void send_update_chat_last_message(Dialog *d, const char *source);
@@ -3000,10 +2993,6 @@ class MessagesManager final : public Actor {
   void on_message_db_fts_result(Result<MessageDbFtsResult> result, string offset, int32 limit,
                                 Promise<td_api::object_ptr<td_api::foundMessages>> &&promise);
 
-  void on_message_db_calls_result(Result<MessageDbCallsResult> result, MessageId first_db_message_id,
-                                  MessageId offset_message_id, int32 limit, MessageSearchFilter filter,
-                                  Promise<td_api::object_ptr<td_api::foundMessages>> &&promise);
-
   void process_viewed_message(Dialog *d, const vector<MessageId> &viewed_message_ids, bool is_first);
 
   void on_load_active_live_location_message_full_ids_from_database(string value);
@@ -3063,6 +3052,13 @@ class MessagesManager final : public Actor {
 
   bool update_dialog_draft_message(Dialog *d, unique_ptr<DraftMessage> &&draft_message, bool from_update,
                                    bool need_update_dialog_pos, bool need_delete_files, bool from_database);
+
+  void set_dialog_ai_compose_style(Dialog *d, unique_ptr<AiComposeStyle> &&ai_compose_style);
+
+  void on_get_ai_compose_style_tone_name(DialogId dialog_id, uint64 generation,
+                                         unique_ptr<AiComposeStyle> &&ai_compose_style, Result<string> r_tone_name);
+
+  void do_set_dialog_ai_compose_style(Dialog *d, unique_ptr<AiComposeStyle> &&ai_compose_style);
 
   void clear_dialog_draft_by_sent_message(Dialog *d, const Message *m, bool need_update_dialog_pos);
 
@@ -3235,9 +3231,6 @@ class MessagesManager final : public Actor {
                                     bool is_scheduled);
 
   unique_ptr<Dialog> parse_dialog(DialogId dialog_id, const BufferSlice &value, const char *source);
-
-  void load_calls_db_state();
-  void save_calls_db_state();
 
   void add_message_dependencies(Dependencies &dependencies, const Message *m) const;
 
@@ -3425,6 +3418,9 @@ class MessagesManager final : public Actor {
 
   uint64 current_message_edit_generation_ = 0;
 
+  FlatHashMap<DialogId, uint64, DialogIdHash> pending_dialog_ai_compose_style_generations_;
+  uint64 current_ai_compose_style_generation_ = 0;
+
   std::unordered_set<DialogListId, DialogListIdHash> postponed_unread_message_count_updates_;
   std::unordered_set<DialogListId, DialogListIdHash> postponed_unread_chat_count_updates_;
 
@@ -3539,19 +3535,6 @@ class MessagesManager final : public Actor {
     FlatHashSet<MessageId, MessageIdHash> message_ids;
   };
   FlatHashMap<DialogId, MessageIds, DialogIdHash> dialog_bot_command_message_ids_;
-
-  struct CallsDbState {
-    std::array<MessageId, 2> first_calls_database_message_id_by_index;
-    std::array<int32, 2> message_count_by_index;
-
-    template <class StorerT>
-    void store(StorerT &storer) const;
-
-    template <class ParserT>
-    void parse(ParserT &parser);
-  };
-
-  CallsDbState calls_db_state_;
 
   int64 viewed_live_location_task_id_ = 0;
   FlatHashMap<int64, MessageFullId> viewed_live_location_tasks_;  // task_id -> task

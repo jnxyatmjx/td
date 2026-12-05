@@ -7,6 +7,7 @@
 #include "td/telegram/MessageQueryManager.h"
 
 #include "td/telegram/AccessRights.h"
+#include "td/telegram/AiComposeStyle.h"
 #include "td/telegram/AuthManager.h"
 #include "td/telegram/ChannelParticipantFilter.h"
 #include "td/telegram/ChatManager.h"
@@ -34,6 +35,7 @@
 #include "td/telegram/MessageContentDupType.h"
 #include "td/telegram/MessageContentType.h"
 #include "td/telegram/MessageCopyOptions.h"
+#include "td/telegram/MessageDb.h"
 #include "td/telegram/MessageEntity.h"
 #include "td/telegram/MessageReaction.h"
 #include "td/telegram/MessageSearchOffset.h"
@@ -44,6 +46,7 @@
 #include "td/telegram/ReplyMarkup.h"
 #include "td/telegram/RequestedDialogType.h"
 #include "td/telegram/RichMessage.h"
+#include "td/telegram/SavedMessagesManager.h"
 #include "td/telegram/SearchPostsFlood.h"
 #include "td/telegram/SecretChatsManager.h"
 #include "td/telegram/ServerMessageId.h"
@@ -60,6 +63,8 @@
 
 #include "td/db/binlog/BinlogEvent.h"
 #include "td/db/binlog/BinlogHelper.h"
+#include "td/db/SqliteKeyValue.h"
+#include "td/db/SqliteKeyValueAsync.h"
 
 #include "td/actor/MultiPromise.h"
 #include "td/actor/SleepActor.h"
@@ -656,6 +661,57 @@ class SearchSentMediaQuery final : public Td::ResultHandler {
   }
 };
 
+class SearchCallMessagesQuery final : public Td::ResultHandler {
+  Promise<td_api::object_ptr<td_api::foundMessages>> promise_;
+  MessageId from_message_id_;
+  int32 limit_;
+  MessageSearchFilter filter_;
+
+ public:
+  explicit SearchCallMessagesQuery(Promise<td_api::object_ptr<td_api::foundMessages>> &&promise)
+      : promise_(std::move(promise)) {
+  }
+
+  void send(MessageId from_message_id, int32 limit, MessageSearchFilter filter) {
+    from_message_id_ = from_message_id;
+    limit_ = limit;
+    filter_ = filter;
+
+    auto offset_id = from_message_id.get_server_message_id().get();
+    send_query(G()->net_query_creator().create(telegram_api::messages_search(
+        0, telegram_api::make_object<telegram_api::inputPeerEmpty>(), string(), nullptr, nullptr,
+        vector<telegram_api::object_ptr<telegram_api::Reaction>>(), 0, get_input_messages_filter(filter), 0,
+        std::numeric_limits<int32>::max(), offset_id, 0, limit, std::numeric_limits<int32>::max(), 0, 0)));
+  }
+
+  void on_result(BufferSlice packet) final {
+    auto result_ptr = fetch_result<telegram_api::messages_search>(packet);
+    if (result_ptr.is_error()) {
+      return on_error(result_ptr.move_as_error());
+    }
+
+    auto info = get_messages_info(td_, DialogId(), result_ptr.move_as_ok(), "SearchCallMessagesQuery");
+    td_->messages_manager_->get_channel_differences_if_needed(
+        std::move(info),
+        PromiseCreator::lambda([actor_id = td_->message_query_manager_actor_.get(), from_message_id = from_message_id_,
+                                limit = limit_, filter = filter_,
+                                promise = std::move(promise_)](Result<MessagesInfo> &&result) mutable {
+          if (result.is_error()) {
+            promise.set_error(result.move_as_error());
+          } else {
+            auto info = result.move_as_ok();
+            send_closure(actor_id, &MessageQueryManager::on_get_call_messages, from_message_id, limit, filter,
+                         info.total_count, std::move(info.messages), std::move(promise));
+          }
+        }),
+        "SearchCallMessagesQuery");
+  }
+
+  void on_error(Status status) final {
+    promise_.set_error(std::move(status));
+  }
+};
+
 class CheckSearchPostsFloodQuery final : public Td::ResultHandler {
   Promise<td_api::object_ptr<td_api::publicPostSearchLimits>> promise_;
 
@@ -871,6 +927,86 @@ class GetRecentLocationsQuery final : public Td::ResultHandler {
 
   void on_error(Status status) final {
     td_->dialog_manager_->on_get_dialog_error(dialog_id_, status, "GetRecentLocationsQuery");
+    promise_.set_error(std::move(status));
+  }
+};
+
+class GetSearchCountersQuery final : public Td::ResultHandler {
+  Promise<vector<int32>> promise_;
+  DialogId dialog_id_;
+  MessageTopic message_topic_;
+  vector<MessageSearchFilter> filters_;
+
+ public:
+  explicit GetSearchCountersQuery(Promise<vector<int32>> &&promise) : promise_(std::move(promise)) {
+  }
+
+  void send(DialogId dialog_id, MessageTopic message_topic, vector<MessageSearchFilter> filters) {
+    auto input_peer = td_->dialog_manager_->get_input_peer(dialog_id, AccessRights::Read);
+    if (input_peer == nullptr) {
+      return promise_.set_error(400, "Can't access the chat");
+    }
+
+    dialog_id_ = dialog_id;
+    message_topic_ = message_topic;
+    filters_ = std::move(filters);
+
+    auto input_filters = transform(filters_, [](MessageSearchFilter filter) {
+      CHECK(filter != MessageSearchFilter::Empty);
+      CHECK(filter != MessageSearchFilter::UnreadMention);
+      CHECK(filter != MessageSearchFilter::FailedToSend);
+      CHECK(filter != MessageSearchFilter::UnreadReaction);
+      CHECK(filter != MessageSearchFilter::UnreadPollVote);
+      return get_input_messages_filter(filter);
+    });
+
+    auto saved_input_peer = message_topic.get_saved_input_peer(td_);
+    auto top_msg_id = message_topic.get_input_top_msg_id();
+    int32 flags = 0;
+    if (top_msg_id != 0) {
+      flags |= telegram_api::messages_getSearchCounters::TOP_MSG_ID_MASK;
+    }
+    send_query(G()->net_query_creator().create(telegram_api::messages_getSearchCounters(
+        flags, std::move(input_peer), std::move(saved_input_peer), top_msg_id, std::move(input_filters))));
+  }
+
+  void on_result(BufferSlice packet) final {
+    auto result_ptr = fetch_result<telegram_api::messages_getSearchCounters>(packet);
+    if (result_ptr.is_error()) {
+      return on_error(result_ptr.move_as_error());
+    }
+
+    auto result = result_ptr.move_as_ok();
+    bool is_valid = result.size() == filters_.size();
+    for (size_t i = 0; is_valid && i < result.size(); i++) {
+      is_valid = result[i]->filter_->get_id() == get_input_messages_filter(filters_[i])->get_id();
+    }
+    if (!is_valid) {
+      LOG(ERROR) << "Receive unexpected response for get message count in " << dialog_id_ << " with filters "
+                 << filters_ << ": " << to_string(result);
+      return on_error(Status::Error(500, "Receive wrong response"));
+    }
+
+    vector<int32> counts;
+    for (size_t i = 0; i < result.size(); i++) {
+      auto filter = filters_[i];
+      auto total_count = result[i]->count_;
+      LOG(INFO) << "Receive " << total_count << " message count in " << dialog_id_ << " with filter " << filter;
+      if (total_count < 0) {
+        LOG(ERROR) << "Receive total message count = " << total_count << " in " << dialog_id_ << " with "
+                   << message_topic_ << " and filter " << filter;
+        total_count = 0;
+      }
+      if (message_topic_.is_empty()) {
+        td_->messages_manager_->on_get_dialog_message_count(dialog_id_, filter, total_count);
+      }
+      counts.push_back(total_count);
+    }
+    promise_.set_value(std::move(counts));
+  }
+
+  void on_error(Status status) final {
+    td_->dialog_manager_->on_get_dialog_error(dialog_id_, status, "GetSearchCountersQuery");
     promise_.set_error(std::move(status));
   }
 };
@@ -2305,6 +2441,48 @@ class UnpinAllMessagesQuery final : public Td::ResultHandler {
   }
 };
 
+class SetChatStyleQuery final : public Td::ResultHandler {
+  Promise<Unit> promise_;
+  DialogId dialog_id_;
+  unique_ptr<AiComposeStyle> ai_compose_style_;
+
+ public:
+  explicit SetChatStyleQuery(Promise<Unit> &&promise) : promise_(std::move(promise)) {
+  }
+
+  void send(DialogId dialog_id, unique_ptr<AiComposeStyle> &&ai_compose_style) {
+    dialog_id_ = dialog_id;
+    ai_compose_style_ = std::move(ai_compose_style);
+    auto input_peer = td_->dialog_manager_->get_input_peer(dialog_id, AccessRights::Read);
+    if (input_peer == nullptr) {
+      return on_error(Status::Error(400, "Can't access the chat"));
+    }
+    telegram_api::object_ptr<telegram_api::inputAiComposeStyle> input_style;
+    if (ai_compose_style_ != nullptr) {
+      input_style = ai_compose_style_->get_input_ai_compose_style();
+    }
+    send_query(G()->net_query_creator().create(
+        telegram_api::aicompose_setChatStyle(0, std::move(input_peer), std::move(input_style))));
+  }
+
+  void on_result(BufferSlice packet) final {
+    auto result_ptr = fetch_result<telegram_api::aicompose_setChatStyle>(packet);
+    if (result_ptr.is_error()) {
+      return on_error(result_ptr.move_as_error());
+    }
+
+    bool result = result_ptr.ok();
+    LOG(INFO) << "Receive result for SetChatStyleQuery: " << result;
+    td_->messages_manager_->on_update_dialog_ai_compose_style(dialog_id_, std::move(ai_compose_style_));
+    promise_.set_value(Unit());
+  }
+
+  void on_error(Status status) final {
+    td_->dialog_manager_->on_get_dialog_error(dialog_id_, status, "SetChatStyleQuery");
+    promise_.set_error(std::move(status));
+  }
+};
+
 class MessageQueryManager::UploadCoverCallback final : public FileManager::UploadCallback {
  public:
   void on_upload_ok(FileUploadId file_upload_id, telegram_api::object_ptr<telegram_api::InputFile> input_file) final {
@@ -2411,6 +2589,16 @@ MessageQueryManager::MessageQueryManager(Td *td, ActorShared<> parent) : td_(td)
 
 MessageQueryManager::~MessageQueryManager() {
   Scheduler::instance()->destroy_on_scheduler(G()->get_gc_scheduler_id(), rich_message_full_id_to_file_source_id_);
+}
+
+void MessageQueryManager::start_up() {
+  init();
+}
+
+void MessageQueryManager::init() {
+  if (!td_->auth_manager_->is_bot()) {
+    load_calls_db_state();
+  }
 }
 
 void MessageQueryManager::tear_down() {
@@ -2859,6 +3047,10 @@ void MessageQueryManager::do_upload_message_content(MessageContentUploadId uploa
       if (can_have_multiple_files) {
         if (file_view.empty()) {
           on_upload_message_media_finished(upload_id, static_cast<int32>(i), Status::OK());
+
+          // the query must not be changed by the callback
+          auto new_it = upload_message_content_queries_.find(upload_id);
+          CHECK(new_it != upload_message_content_queries_.end() && &new_it->second == &query);
           continue;
         }
         if (!file_view.has_full_remote_location() && file_view.has_url()) {
@@ -3004,6 +3196,11 @@ void MessageQueryManager::on_upload_thumbnail(FileUploadId thumbnail_file_upload
 
   if (thumbnail_input_file == nullptr) {
     query.callback_->on_failed_to_upload_message_content_thumbnail(upload_id, media_pos);
+
+    // the query must not be changed by the callback
+    auto new_it = upload_message_content_queries_.find(upload_id);
+    CHECK(new_it != upload_message_content_queries_.end() && &new_it->second == &query);
+
     delete_message_content_thumbnail(td_, query.content_.get(), media_pos);
     FileUploadId::delete_file_upload_id(&query.thumbnail_file_upload_ids_, media_pos);
   }
@@ -3084,6 +3281,11 @@ void MessageQueryManager::on_upload_message_media_success(
       dup_message_content(td_, query.dialog_id_, content.get(), MessageContentDupType::Send, false,
                           MessageCopyOptions()),
       media_pos == -1, is_content_changed, need_update);
+
+  // the query must not be changed by the callback
+  auto new_it = upload_message_content_queries_.find(upload_id);
+  CHECK(new_it != upload_message_content_queries_.end() && &new_it->second == &query);
+
   merge_and_compare_message_contents(td_, message_content.get(), content.get(), false, query.dialog_id_,
                                      media_pos == -1, query.file_upload_ids_, query.ttl_, 0.0, nullptr,
                                      is_content_changed, need_update);
@@ -3405,6 +3607,251 @@ void MessageQueryManager::on_get_outgoing_document_messages(
   promise.set_value(std::move(result));
 }
 
+template <class StorerT>
+void MessageQueryManager::CallsDbState::store(StorerT &storer) const {
+  using td::store;
+  store(static_cast<int32>(first_calls_database_message_id_by_index.size()), storer);
+  for (auto first_message_id : first_calls_database_message_id_by_index) {
+    store(first_message_id, storer);
+  }
+  store(static_cast<int32>(message_count_by_index.size()), storer);
+  for (auto message_count : message_count_by_index) {
+    store(message_count, storer);
+  }
+}
+
+template <class ParserT>
+void MessageQueryManager::CallsDbState::parse(ParserT &parser) {
+  using td::parse;
+  int32 size;
+  parse(size, parser);
+  if (static_cast<size_t>(size) > first_calls_database_message_id_by_index.size()) {
+    return parser.set_error("Wrong first_calls_database_message_id_by_index table size");
+  }
+  for (int32 i = 0; i < size; i++) {
+    parse(first_calls_database_message_id_by_index[i], parser);
+  }
+  parse(size, parser);
+  if (static_cast<size_t>(size) > message_count_by_index.size()) {
+    return parser.set_error("Wrong message_count_by_index table size");
+  }
+  for (int32 i = 0; i < size; i++) {
+    parse(message_count_by_index[i], parser);
+  }
+}
+
+void MessageQueryManager::load_calls_db_state() {
+  if (!G()->use_message_database()) {
+    return;
+  }
+  auto value = G()->td_db()->get_sqlite_sync_pmc()->get("calls_db_state");
+  if (value.empty()) {
+    return;
+  }
+  auto status = log_event_parse(calls_db_state_, value);
+  if (status.is_error()) {
+    LOG(ERROR) << "Failed to parse calls database state: " << status;
+    calls_db_state_ = CallsDbState();
+    return;
+  }
+  LOG(INFO) << "Load calls database state " << calls_db_state_.first_calls_database_message_id_by_index[0] << " ("
+            << calls_db_state_.message_count_by_index[0] << ") "
+            << calls_db_state_.first_calls_database_message_id_by_index[1] << " ("
+            << calls_db_state_.message_count_by_index[1] << ")";
+}
+
+void MessageQueryManager::save_calls_db_state() {
+  if (!G()->use_message_database()) {
+    return;
+  }
+
+  LOG(INFO) << "Save calls database state " << calls_db_state_.first_calls_database_message_id_by_index[0] << " ("
+            << calls_db_state_.message_count_by_index[0] << ") "
+            << calls_db_state_.first_calls_database_message_id_by_index[1] << " ("
+            << calls_db_state_.message_count_by_index[1] << ")";
+  G()->td_db()->get_sqlite_pmc()->set("calls_db_state", log_event_store(calls_db_state_).as_slice().str(), Auto());
+}
+
+void MessageQueryManager::update_call_message_count_by_index(DialogId dialog_id, int diff, int32 index_mask) {
+  int i = static_cast<int>(MessageSearchFilter::Call) - 1;
+  for (auto &message_count : calls_db_state_.message_count_by_index) {
+    if (((index_mask >> i) & 1) != 0 && message_count != -1) {
+      message_count += diff;
+      if (message_count < 0) {
+        if (dialog_id.get_type() == DialogType::SecretChat) {
+          message_count = 0;
+        } else {
+          message_count = -1;
+        }
+      }
+      save_calls_db_state();
+    }
+    i++;
+  }
+}
+
+void MessageQueryManager::search_call_messages(const string &offset, int32 limit, bool only_missed,
+                                               Promise<td_api::object_ptr<td_api::foundMessages>> &&promise) {
+  if (limit <= 0) {
+    return promise.set_error(400, "Parameter limit must be positive");
+  }
+  if (limit > MAX_SEARCH_MESSAGES) {
+    limit = MAX_SEARCH_MESSAGES;
+  }
+
+  MessageId offset_message_id;
+  if (!offset.empty()) {
+    auto r_offset_server_message_id = to_integer_safe<int32>(offset);
+    if (r_offset_server_message_id.is_error()) {
+      return promise.set_error(400, "Invalid offset specified");
+    }
+
+    offset_message_id = MessageId(ServerMessageId(r_offset_server_message_id.ok()));
+  }
+
+  auto filter = only_missed ? MessageSearchFilter::MissedCall : MessageSearchFilter::Call;
+  if (G()->use_message_database()) {
+    // try to use database
+    MessageId first_db_message_id =
+        calls_db_state_.first_calls_database_message_id_by_index[call_message_search_filter_index(filter)];
+    int32 message_count = calls_db_state_.message_count_by_index[call_message_search_filter_index(filter)];
+    auto fixed_from_message_id = offset_message_id;
+    if (fixed_from_message_id == MessageId()) {
+      fixed_from_message_id = MessageId::max();
+    }
+    CHECK(fixed_from_message_id.is_server());
+    LOG(INFO) << "Search call messages from " << fixed_from_message_id << ", have up to " << first_db_message_id
+              << ", message_count = " << message_count;
+    if (first_db_message_id < fixed_from_message_id && message_count != -1) {
+      LOG(INFO) << "Search messages in database from " << fixed_from_message_id << " and with limit " << limit;
+
+      MessageDbCallsQuery db_query;
+      db_query.filter = filter;
+      db_query.from_unique_message_id = fixed_from_message_id.get_server_message_id().get();
+      db_query.limit = limit;
+      G()->td_db()->get_message_db_async()->get_calls(
+          db_query,
+          PromiseCreator::lambda([actor_id = actor_id(this), first_db_message_id, offset_message_id, limit, filter,
+                                  promise = std::move(promise)](Result<MessageDbCallsResult> calls_result) mutable {
+            send_closure(actor_id, &MessageQueryManager::on_message_db_calls_result, std::move(calls_result),
+                         first_db_message_id, offset_message_id, limit, filter, std::move(promise));
+          }));
+      return;
+    }
+  }
+
+  td_->create_handler<SearchCallMessagesQuery>(std::move(promise))->send(offset_message_id, limit, filter);
+}
+
+void MessageQueryManager::on_message_db_calls_result(Result<MessageDbCallsResult> result, MessageId first_db_message_id,
+                                                     MessageId offset_message_id, int32 limit,
+                                                     MessageSearchFilter filter,
+                                                     Promise<td_api::object_ptr<td_api::foundMessages>> &&promise) {
+  TRY_STATUS_PROMISE(promise, G()->close_status());
+  TRY_RESULT_PROMISE(promise, calls_result, std::move(result));
+
+  MessagesManager::FoundMessages found_messages;
+  auto &res = found_messages.message_full_ids;
+
+  CHECK(!first_db_message_id.is_scheduled());
+  res.reserve(calls_result.messages.size());
+  MessageId next_offset_message_id;
+  for (auto &message : calls_result.messages) {
+    auto message_full_id = td_->messages_manager_->on_get_message_from_database(message, "on_message_db_calls_result");
+    auto message_id = message_full_id.get_message_id();
+    if (message_full_id != MessageFullId() && first_db_message_id <= message_id) {
+      if (!next_offset_message_id.is_valid() || message_id < next_offset_message_id) {
+        next_offset_message_id = message_id;
+      }
+      res.push_back(message_full_id);
+    }
+  }
+  found_messages.total_count = calls_db_state_.message_count_by_index[call_message_search_filter_index(filter)];
+  if (next_offset_message_id.is_valid()) {
+    found_messages.next_offset = PSTRING() << next_offset_message_id.get_server_message_id().get();
+  }
+
+  if (res.empty() && first_db_message_id != MessageId::min()) {
+    LOG(INFO) << "No messages found in database";
+    return td_->create_handler<SearchCallMessagesQuery>(std::move(promise))->send(offset_message_id, limit, filter);
+  }
+
+  promise.set_value(td_->messages_manager_->get_found_messages_object(found_messages, "on_message_db_calls_result"));
+}
+
+void MessageQueryManager::on_get_call_messages(MessageId from_message_id, int32 limit, MessageSearchFilter filter,
+                                               int32 total_count,
+                                               vector<telegram_api::object_ptr<telegram_api::Message>> &&messages,
+                                               Promise<td_api::object_ptr<td_api::foundMessages>> &&promise) {
+  TRY_STATUS_PROMISE(promise, G()->close_status());
+
+  LOG(INFO) << "Receive " << messages.size() << " found call messages";
+  if (!MessageId::is_message_id_order_descending(messages, "on_get_call_messages")) {
+    messages.clear();
+  }
+  MessageId first_added_message_id;
+  if (messages.empty()) {
+    // messages may be empty because there are no more messages or they can't be found due to global limit
+    // anyway, pretend that there are no more messages
+    first_added_message_id = MessageId::min();
+  }
+  MessagesManager::FoundMessages found_messages;
+  auto &result = found_messages.message_full_ids;
+  int32 added_message_count = 0;
+  MessageId next_offset_message_id;
+  for (auto &message : messages) {
+    auto message_id = MessageId::get_message_id(message, false);
+    next_offset_message_id = message_id;
+    auto new_message_full_id =
+        td_->messages_manager_->on_get_message(DialogId(), std::move(message), false, false, "on_get_call_messages");
+    if (new_message_full_id == MessageFullId()) {
+      continue;
+    }
+
+    result.push_back(new_message_full_id);
+    added_message_count++;
+
+    CHECK(message_id == new_message_full_id.get_message_id());
+    CHECK(message_id.is_valid());
+    first_added_message_id = message_id;
+  }
+  if (total_count < added_message_count) {
+    LOG(ERROR) << "Receive total_count = " << total_count << ", but added " << added_message_count
+               << " messages out of " << messages.size();
+    total_count = added_message_count;
+  }
+  if (G()->use_message_database()) {
+    bool update_state = false;
+
+    auto &old_message_count = calls_db_state_.message_count_by_index[call_message_search_filter_index(filter)];
+    if (old_message_count != total_count) {
+      LOG(INFO) << "Update calls database message count to " << total_count;
+      old_message_count = total_count;
+      update_state = true;
+    }
+
+    auto &old_first_db_message_id =
+        calls_db_state_.first_calls_database_message_id_by_index[call_message_search_filter_index(filter)];
+    bool from_the_end = !from_message_id.is_valid() || from_message_id >= MessageId::max();
+    LOG(INFO) << "Have from_the_end = " << from_the_end << ", old_first_db_message_id = " << old_first_db_message_id
+              << ", first_added_message_id = " << first_added_message_id << ", from_message_id = " << from_message_id;
+    if ((from_the_end || (old_first_db_message_id.is_valid() && old_first_db_message_id <= from_message_id)) &&
+        (!old_first_db_message_id.is_valid() || first_added_message_id < old_first_db_message_id)) {
+      LOG(INFO) << "Update calls database first message to " << first_added_message_id;
+      old_first_db_message_id = first_added_message_id;
+      update_state = true;
+    }
+    if (update_state) {
+      save_calls_db_state();
+    }
+  }
+  found_messages.total_count = total_count;
+  if (next_offset_message_id.is_valid()) {
+    found_messages.next_offset = PSTRING() << next_offset_message_id.get_server_message_id().get();
+  }
+  promise.set_value(td_->messages_manager_->get_found_messages_object(found_messages, "on_get_call_messages"));
+}
+
 void MessageQueryManager::check_search_posts_flood(
     const string &query, Promise<td_api::object_ptr<td_api::publicPostSearchLimits>> promise) {
   td_->create_handler<CheckSearchPostsFloodQuery>(std::move(promise))->send(query);
@@ -3585,6 +4032,186 @@ void MessageQueryManager::on_get_recent_locations(DialogId dialog_id, int32 limi
   });
 
   promise.set_value(std::move(result));
+}
+
+void MessageQueryManager::get_dialog_message_count(DialogId dialog_id,
+                                                   const td_api::object_ptr<td_api::MessageTopic> &topic_id,
+                                                   MessageSearchFilter filter, bool return_local,
+                                                   Promise<int32> &&promise) {
+  auto query_promise = PromiseCreator::lambda([promise = std::move(promise)](Result<vector<int32>> r_counts) mutable {
+    TRY_RESULT_PROMISE(promise, counts, std::move(r_counts));
+    CHECK(counts.size() == 1);
+    promise.set_value(std::move(counts[0]));
+  });
+  get_dialog_message_counts(dialog_id, topic_id, {filter}, return_local, std::move(query_promise));
+}
+
+int32 MessageQueryManager::get_dialog_message_count_local(DialogId dialog_id, const MessageTopic &message_topic,
+                                                          MessageSearchFilter filter) const {
+  if (message_topic.is_saved_messages()) {
+    if (filter == MessageSearchFilter::UnreadMention || filter == MessageSearchFilter::UnreadReaction ||
+        filter == MessageSearchFilter::UnreadPollVote || filter == MessageSearchFilter::FailedToSend) {
+      return 0;
+    }
+    return -1;
+  }
+  if (!message_topic.is_empty()) {
+    if ((filter == MessageSearchFilter::UnreadMention || filter == MessageSearchFilter::UnreadPollVote) &&
+        message_topic.is_monoforum()) {
+      return 0;
+    }
+    if (filter == MessageSearchFilter::FailedToSend) {
+      // TODO
+      return 0;
+    }
+    return -1;
+  }
+
+  return td_->messages_manager_->get_dialog_message_count_local(dialog_id, filter);
+}
+
+static Promise<vector<int32>> get_merged_message_counts_promise(vector<MessageSearchFilter> filters,
+                                                                vector<int32> counts,
+                                                                vector<MessageSearchFilter> queried_filters,
+                                                                Promise<vector<int32>> &&promise) {
+  return PromiseCreator::lambda([filters = std::move(filters), counts = std::move(counts),
+                                 queried_filters = std::move(queried_filters),
+                                 promise = std::move(promise)](Result<vector<int32>> r_queried_counts) mutable {
+    TRY_RESULT_PROMISE(promise, queried_counts, std::move(r_queried_counts));
+    CHECK(queried_counts.size() == queried_filters.size());
+    for (size_t i = 0; i < queried_filters.size(); i++) {
+      for (size_t j = 0; j < filters.size(); j++) {
+        if (filters[j] == queried_filters[i]) {
+          counts[j] = queried_counts[i];
+        }
+      }
+    }
+    promise.set_value(std::move(counts));
+  });
+}
+
+void MessageQueryManager::get_dialog_message_counts(DialogId dialog_id,
+                                                    const td_api::object_ptr<td_api::MessageTopic> &topic_id,
+                                                    vector<MessageSearchFilter> filters, bool return_local,
+                                                    Promise<vector<int32>> &&promise) {
+  TRY_STATUS_PROMISE(promise, td_->dialog_manager_->check_dialog_access(dialog_id, true, AccessRights::Read,
+                                                                        "get_dialog_message_counts"));
+
+  if (td::contains(filters, MessageSearchFilter::Empty)) {
+    return promise.set_error(400, "Can't use searchMessagesFilterEmpty");
+  }
+  TRY_RESULT_PROMISE(promise, message_topic, MessageTopic::get_message_topic(td_, dialog_id, topic_id));
+
+  auto counts = transform(filters, [this, dialog_id, &message_topic](MessageSearchFilter filter) {
+    return get_dialog_message_count_local(dialog_id, message_topic, filter);
+  });
+
+  vector<MessageSearchFilter> server_filters;
+  vector<MessageSearchFilter> topic_unread_filters;
+  if (!return_local && dialog_id.get_type() != DialogType::SecretChat) {
+    for (size_t i = 0; i < filters.size(); i++) {
+      auto filter = filters[i];
+      if (counts[i] != -1 || filter == MessageSearchFilter::FailedToSend) {
+        continue;
+      }
+      bool is_topic_unread_filter = !message_topic.is_empty() && (filter == MessageSearchFilter::UnreadMention ||
+                                                                  filter == MessageSearchFilter::UnreadReaction ||
+                                                                  filter == MessageSearchFilter::UnreadPollVote);
+      auto &query_filters = is_topic_unread_filter ? topic_unread_filters : server_filters;
+      if (!td::contains(query_filters, filter)) {
+        query_filters.push_back(filter);
+      }
+    }
+  }
+  if (server_filters.empty() && topic_unread_filters.empty()) {
+    return promise.set_value(std::move(counts));
+  }
+  if (message_topic.is_thread()) {
+    return promise.set_error(400, "The specified topic type is unsupported");
+  }
+
+  if (topic_unread_filters.empty()) {
+    return get_dialog_message_counts_from_server(
+        dialog_id, message_topic, server_filters,
+        get_merged_message_counts_promise(std::move(filters), std::move(counts), server_filters, std::move(promise)));
+  }
+  if (!server_filters.empty()) {
+    promise = PromiseCreator::lambda([actor_id = actor_id(this), dialog_id, message_topic, filters,
+                                      server_filters = std::move(server_filters),
+                                      promise = std::move(promise)](Result<vector<int32>> r_counts) mutable {
+      TRY_RESULT_PROMISE(promise, counts, std::move(r_counts));
+      auto query_promise =
+          get_merged_message_counts_promise(std::move(filters), std::move(counts), server_filters, std::move(promise));
+      send_closure(actor_id, &MessageQueryManager::get_dialog_message_counts_from_server, dialog_id,
+                   std::move(message_topic), std::move(server_filters), std::move(query_promise));
+    });
+  }
+  get_topic_unread_message_counts(dialog_id, message_topic, topic_unread_filters,
+                                  get_merged_message_counts_promise(std::move(filters), std::move(counts),
+                                                                    topic_unread_filters, std::move(promise)));
+}
+
+void MessageQueryManager::get_topic_unread_message_counts(DialogId dialog_id, const MessageTopic &message_topic,
+                                                          vector<MessageSearchFilter> filters,
+                                                          Promise<vector<int32>> &&promise) {
+  if (message_topic.is_forum()) {
+    auto query_promise =
+        PromiseCreator::lambda([filters = std::move(filters), promise = std::move(promise)](
+                                   Result<td_api::object_ptr<td_api::forumTopic>> r_forum_topic) mutable {
+          TRY_RESULT_PROMISE(promise, forum_topic, std::move(r_forum_topic));
+          if (forum_topic == nullptr) {
+            return promise.set_error(400, "Topic not found");
+          }
+          promise.set_value(transform(filters, [&forum_topic](MessageSearchFilter filter) {
+            switch (filter) {
+              case MessageSearchFilter::UnreadMention:
+                return forum_topic->unread_mention_count_;
+              case MessageSearchFilter::UnreadReaction:
+                return forum_topic->unread_reaction_count_;
+              case MessageSearchFilter::UnreadPollVote:
+                return forum_topic->unread_poll_vote_count_;
+              default:
+                UNREACHABLE();
+                return 0;
+            }
+          }));
+        });
+    return td_->forum_topic_manager_->get_forum_topic(dialog_id, message_topic.get_forum_topic_id(),
+                                                      std::move(query_promise));
+  }
+
+  CHECK(message_topic.is_monoforum());
+  CHECK(filters.size() == 1 && filters[0] == MessageSearchFilter::UnreadReaction);
+  auto query_promise = PromiseCreator::lambda(
+      [promise = std::move(promise)](Result<td_api::object_ptr<td_api::directMessagesChatTopic>> r_topic) mutable {
+        TRY_RESULT_PROMISE(promise, topic, std::move(r_topic));
+        if (topic == nullptr) {
+          return promise.set_error(400, "Topic not found");
+        }
+        promise.set_value(vector<int32>{narrow_cast<int32>(topic->unread_reaction_count_)});
+      });
+  td_->saved_messages_manager_->get_monoforum_topic(dialog_id, message_topic.get_monoforum_saved_messages_topic_id(),
+                                                    std::move(query_promise));
+}
+
+void MessageQueryManager::get_dialog_message_counts_from_server(DialogId dialog_id, MessageTopic message_topic,
+                                                                vector<MessageSearchFilter> filters,
+                                                                Promise<vector<int32>> &&promise) {
+  LOG(INFO) << "Get number of messages in " << dialog_id << " with " << message_topic << " filtered by " << filters
+            << " from the server";
+
+  switch (dialog_id.get_type()) {
+    case DialogType::User:
+    case DialogType::Chat:
+    case DialogType::Channel:
+      td_->create_handler<GetSearchCountersQuery>(std::move(promise))
+          ->send(dialog_id, message_topic, std::move(filters));
+      break;
+    case DialogType::None:
+    case DialogType::SecretChat:
+    default:
+      UNREACHABLE();
+  }
 }
 
 void MessageQueryManager::get_dialog_message_position_from_server(DialogId dialog_id, MessageTopic message_topic,
@@ -3973,9 +4600,13 @@ void MessageQueryManager::process_discussion_message(
           expected_dialog_id, max_message_id,
           PromiseCreator::lambda([actor_id = actor_id(this), result = std::move(result), dialog_id, message_id,
                                   expected_dialog_id, expected_message_id,
-                                  promise = std::move(promise)](Unit ignored) mutable {
-            send_closure(actor_id, &MessageQueryManager::process_discussion_message_impl, std::move(result), dialog_id,
-                         message_id, expected_dialog_id, expected_message_id, std::move(promise));
+                                  promise = std::move(promise)](Result<Unit> &&r_result) mutable {
+            if (r_result.is_error()) {
+              promise.set_error(r_result.move_as_error());
+            } else {
+              send_closure(actor_id, &MessageQueryManager::process_discussion_message_impl, std::move(result),
+                           dialog_id, message_id, expected_dialog_id, expected_message_id, std::move(promise));
+            }
           }),
           "process_discussion_message");
     }
@@ -4889,7 +5520,7 @@ void MessageQueryManager::delete_reactions_by_sender(DialogId dialog_id, DialogI
 void MessageQueryManager::delete_reaction_by_sender(DialogId dialog_id, MessageId message_id, DialogId sender_dialog_id,
                                                     Promise<Unit> &&promise) {
   TRY_STATUS_PROMISE(promise, td_->dialog_manager_->check_dialog_access(dialog_id, true, AccessRights::Write,
-                                                                        "delete_reactions_by_sender"));
+                                                                        "delete_reaction_by_sender"));
   if (!td_->dialog_manager_->have_input_peer(sender_dialog_id, false, AccessRights::Know)) {
     return promise.set_error(400, "Reaction sender not found");
   }
@@ -5239,6 +5870,16 @@ void MessageQueryManager::unpin_all_dialog_messages_on_server(DialogId dialog_id
   };
   run_affected_history_query_until_complete(dialog_id, std::move(query), true,
                                             get_erase_log_event_promise(log_event_id, std::move(promise)));
+}
+
+void MessageQueryManager::set_dialog_text_composition_parameters(
+    DialogId dialog_id, td_api::object_ptr<td_api::textCompositionParameters> &&text_composition_parameters,
+    Promise<Unit> &&promise) {
+  TRY_STATUS_PROMISE(promise, td_->dialog_manager_->check_dialog_access(dialog_id, false, AccessRights::Read,
+                                                                        "set_dialog_text_composition_parameters"));
+  TRY_RESULT_PROMISE(promise, ai_compose_style,
+                     td_->translation_manager_->get_ai_compose_style(std::move(text_composition_parameters)));
+  td_->create_handler<SetChatStyleQuery>(std::move(promise))->send(dialog_id, std::move(ai_compose_style));
 }
 
 void MessageQueryManager::on_update_emoji_game_info(

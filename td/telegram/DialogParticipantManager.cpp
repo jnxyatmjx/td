@@ -1159,6 +1159,8 @@ void DialogParticipantManager::update_user_online_member_count(UserId user_id) {
 
   auto now = G()->unix_time();
   vector<DialogId> expired_dialog_ids;
+  auto user_count = user_online_member_dialogs_.size();
+  auto dialog_count = online_member_dialogs.size();
   for (const auto &it : online_member_dialogs) {
     auto dialog_id = it.first;
     auto time = it.second;
@@ -1180,6 +1182,10 @@ void DialogParticipantManager::update_user_online_member_count(UserId user_id) {
         UNREACHABLE();
         break;
     }
+
+    // the maps must not be changed while they are traversed
+    CHECK(user_online_member_dialogs_.size() == user_count);
+    CHECK(online_member_dialogs.size() == dialog_count);
   }
   for (auto &dialog_id : expired_dialog_ids) {
     online_member_dialogs.erase(dialog_id);
@@ -2800,7 +2806,7 @@ void DialogParticipantManager::set_channel_participant_status(
   }
   if (participant_dialog_id.get_type() != DialogType::User) {
     if (new_status.is_administrator() || new_status.is_member() || new_status.is_restricted()) {
-      return promise.set_error(400, "Other chats can be only banned or unbanned");
+      return promise.set_error(400, "Other chats can only be banned or unbanned");
     }
     // always pretend that old_status is different
     return restrict_channel_participant(
@@ -2997,7 +3003,7 @@ void DialogParticipantManager::restrict_channel_participant(ChannelId channel_id
       break;
     case DialogType::Channel:
       if (new_status.is_administrator() || new_status.is_member() || new_status.is_restricted()) {
-        return promise.set_error(400, "Other chats can be only banned or unbanned");
+        return promise.set_error(400, "Other chats can only be banned or unbanned");
       }
       break;
     default:
